@@ -1,15 +1,50 @@
-import SwiftUI
 import AppKit
 
 enum AutoOCRRuntime {
     static weak var manager: OCRManager?
+    /// 종료가 시작되면 캡처 재연결과 영역 선택 재시작을 막는다. 메인 스레드에서만 바꾼다.
+    static var isQuitting = false
 }
 
 final class AutoOCRAppDelegate: NSObject, NSApplicationDelegate {
+    private var manager: OCRManager?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Task { @MainActor in
-            AutoOCRRuntime.manager?.finishLaunching()
+        guard !Self.isRunningTests else { return }
+        installQuitMenuIfNeeded()
+        let manager = OCRManager()
+        self.manager = manager
+        ControlPanelController.shared.connect(manager)
+        manager.finishLaunching()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        ControlPanelController.shared.hide()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        manager?.refreshScreenAccess()
+        installQuitMenuIfNeeded()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 테스트 호스트는 XCTest가 프로세스를 닫는다. 강제 exit와 겹치면 러너가 멈춘다.
+        if Self.isRunningTests { return .terminateNow }
+        if AutoOCRRuntime.isQuitting {
+            return .terminateNow
         }
+        AutoOCRRuntime.isQuitting = true
+        let manager = AutoOCRRuntime.manager
+        Task { @MainActor in
+            await manager?.shutdownForQuit()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        // ScreenCaptureKit이 stop을 끝까지 잡지 않아도 프로세스가 도크에 남지 않게 한다.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            exit(0)
+        }
+        return .terminateLater
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -63,25 +98,50 @@ final class AutoOCRAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() {
         NSApp.terminate(nil)
     }
+
+    private static var isRunningTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil { return true }
+        return NSClassFromString("XCTestCase") != nil
+    }
+
+    /// 패널에서 ⌘Q를 사용할 수 있도록 앱 메뉴를 설치한다.
+    func installQuitMenuIfNeeded() {
+        let main = NSApp.mainMenu ?? NSMenu()
+        if NSApp.mainMenu == nil {
+            NSApp.mainMenu = main
+        }
+        let appItem: NSMenuItem
+        if let first = main.items.first, first.submenu != nil {
+            appItem = first
+        } else {
+            appItem = NSMenuItem()
+            appItem.submenu = NSMenu(title: "autoOCR")
+            main.insertItem(appItem, at: 0)
+        }
+        guard let appMenu = appItem.submenu else { return }
+        let hasQuit = appMenu.items.contains { item in
+            item.action == #selector(NSApplication.terminate(_:)) && item.keyEquivalent == "q"
+        }
+        if hasQuit { return }
+        let quit = NSMenuItem(title: "autoOCR 종료",
+                              action: #selector(NSApplication.terminate(_:)),
+                              keyEquivalent: "q")
+        quit.keyEquivalentModifierMask = .command
+        appMenu.addItem(quit)
+    }
 }
 
 // 메뉴바 상주 유틸리티. 하나의 OCRManager를 앱 전역에서 공유한다.
 @main
-struct autoOCRApp: App {
-    @NSApplicationDelegateAdaptor(AutoOCRAppDelegate.self) private var appDelegate
-    @StateObject private var ocrManager = OCRManager()
-
-    init() {
-        Self.activateExistingInstanceIfNeeded()
-    }
-
-    var body: some Scene {
-        MenuBarExtra(isInserted: ocrManager.menuBarIconBinding) {
-            ContentView(ocrManager: ocrManager, chrome: .menuExtra)
-        } label: {
-            Image(systemName: ocrManager.isCapturing ? "record.circle" : "text.viewfinder")
-        }
-        .menuBarExtraStyle(.window)
+@MainActor
+struct autoOCRApp {
+    static func main() {
+        activateExistingInstanceIfNeeded()
+        let app = NSApplication.shared
+        let delegate = AutoOCRAppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     /// 이미 실행 중이면 기존 인스턴스만 살리고 중복 실행을 막는다.
